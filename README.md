@@ -11,7 +11,7 @@
 把 `satlings.py` 和 `nfts.txt` 放在服务器同一个目录。`nfts.txt` 每行一只 NFT，格式为 `编号,物种,钱包地址`。同一文件可以填写不同的钱包，每次提交使用对应 NFT 这一行的 BTC 公开地址。也可追加第四列 `held_since`，即该 NFT 从哪个 BTC 区块起由此钱包持有（包含该高度）；只有知道真实高度时才填。
 
 ```text
-2824,Magma,<持有这只 NFT 的 BTC 钱包地址>
+nftid,species,<持有这只 NFT 的 BTC 钱包地址>
 ```
 
 空行、以 `#` 开头的注释会忽略。编号不能重复。物种支持 Golden、Magma、Crystal、Shadow、Slime、Robo、Shroom、Ghost，大小写不敏感。
