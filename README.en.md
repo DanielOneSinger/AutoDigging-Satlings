@@ -11,7 +11,7 @@ See [`requirements.txt`](requirements.txt). The script uses only the Python stan
 Place `satlings.py` and `nfts.txt` in the same directory. Enter one NFT per line, in the format `nft_id,species,wallet_address`. Each NFT can use a different public Bitcoin wallet. The optional fourth column, `held_since`, is the first block at which that wallet held the NFT, inclusive. Enter it if the NFT moved to that wallet after launch and you know the transfer height.
 
 ```text
-2824,Magma,<public BTC wallet address holding the NFT>
+nftid,species,<public BTC wallet address holding the NFT>
 ```
 
 Blank lines and lines beginning with `#` are ignored. NFT IDs must be unique. Supported species are Golden, Magma, Crystal, Shadow, Slime, Robo, Shroom, and Ghost (case-insensitive).
