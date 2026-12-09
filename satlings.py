@@ -6,35 +6,41 @@ import fcntl
 import json
 import logging
 from pathlib import Path
+import random
 import re
 import sqlite3
 import time
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
+from html import unescape
 from http.client import HTTPException
-from html.parser import HTMLParser
-from urllib.parse import urlencode
+from urllib.error import HTTPError
+from urllib.parse import urlencode, urljoin, urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
 APIS = ("https://mempool.space/api", "https://blockstream.info/api")
-FORM = ("https://docs.google.com/forms/d/e/"
-        "1FAIpQLSfnG0Ke5cPNw-scjUeNeWDg8qyt3WgE-NSymS3kErMe2nOn5g/formResponse")
-FIELDS = ("754714491", "2002794206", "2085213909", "125423587",
-          "1139567416", "499580372", "1948022805")
+FORM_ENDPOINT = ("https://docs.google.com/forms/d/e/"
+                 "1FAIpQLSfnG0Ke5cPNw-scjUeNeWDg8qyt3WgE-NSymS3kErMe2nOn5g/formResponse")
+FORM_FIELDS = (("754714491", "wallet"), ("2002794206", "block"), ("2085213909", "hash"),
+               ("125423587", "item"), ("1139567416", "species"), ("499580372", "vein"),
+               ("1948022805", "find"))
+FINDS_API = "https://trade.satlings.xyz/api/finds/submit"
+SATLINGS_ORIGIN = "https://satlings.xyz"
 VEINS = ((170, "Magma"), (330, "Crystal"), (480, "Shadow"), (630, "Slime"),
          (770, "Robo"), (890, "Shroom"), (1000, "Ghost"))
 SPECIES = {name.lower(): name for _, name in VEINS + ((0, "Golden"),)}
-RECEIPTS = ("your response has been recorded", "我們已經收到您回覆的表格",
-            "我们已经收到您回复的表格", "已收到您的答复", "已記錄您的回覆", "已记录您的回复",
-            "您的回复已记录。")
 HASH = re.compile(r"[0-9a-f]{64}")
 WALLET = re.compile(r"bc1[qp][023456789acdefghjklmnpqrstuvwxyz]{10,71}")
 SHANGHAI = timezone(timedelta(hours=8))
 ROOT = Path(__file__).resolve().parent
 NETWORK_ERRORS = (OSError, HTTPException, ValueError)
 BACKFILL_LIMIT = 100
-# First block after the 2026-12-07 12:28 Asia/Shanghai launch announcement.
-LAUNCH_HEIGHT = 979113
+HTTP_302_RETRIES = 3
+SUBMISSION_DELAY_RANGE = (3, 8)
+_next_post_at = None
+DIG_START_HEIGHT = 979113
+# First block after the API cutover at 2026-12-09 11:19 Asia/Shanghai.
+API_START_HEIGHT = 979362
 EXTERNAL_FILENAME = "submitted-elsewhere.txt"
 
 SCHEMA = """
@@ -50,12 +56,15 @@ CREATE TABLE IF NOT EXISTS digs (
     height INTEGER NOT NULL, nft_id INTEGER NOT NULL, block_hash TEXT NOT NULL,
     species TEXT NOT NULL, vein TEXT NOT NULL, ore INTEGER NOT NULL,
     block_day TEXT NOT NULL, status TEXT NOT NULL, detail TEXT, wallet TEXT NOT NULL,
+    api_attempted INTEGER NOT NULL DEFAULT 0,
+    form_attempted INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (height, nft_id)
 );
 CREATE INDEX IF NOT EXISTS digs_status ON digs(status, height, nft_id);
 CREATE INDEX IF NOT EXISTS digs_day ON digs(block_day);
 CREATE TABLE IF NOT EXISTS external_digs (
     height INTEGER NOT NULL, nft_id INTEGER NOT NULL,
+    replay_on_api INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (height, nft_id)
 );
 """
@@ -69,25 +78,6 @@ class NoRedirect(HTTPRedirectHandler):
     # Never follow a redirect from a submission or send its body to a different URL.
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
-
-
-class FormText(HTMLParser):
-    def __init__(self):
-        super().__init__(convert_charrefs=True)
-        self.hidden = 0
-        self.parts = []
-
-    def handle_starttag(self, tag, attrs):
-        if tag in ("head", "script", "style", "template"):
-            self.hidden += 1
-
-    def handle_endtag(self, tag):
-        if tag in ("head", "script", "style", "template") and self.hidden:
-            self.hidden -= 1
-
-    def handle_data(self, data):
-        if not self.hidden:
-            self.parts.append(data)
 
 
 def read_nfts(path):
@@ -132,8 +122,10 @@ def register_external_digs(db, pairs):
         return
     with db:
         db.executemany("INSERT OR IGNORE INTO external_digs (height,nft_id) VALUES (?,?)", sorted(pairs))
+        db.executemany("UPDATE external_digs SET replay_on_api = 0 WHERE height = ? AND nft_id = ?", sorted(pairs))
         db.execute("UPDATE digs SET status = 'cancelled', detail = 'Submitted elsewhere' WHERE status = 'pending' "
-                   "AND EXISTS (SELECT 1 FROM external_digs e WHERE e.height = digs.height AND e.nft_id = digs.nft_id)")
+                   "AND EXISTS (SELECT 1 FROM external_digs e WHERE e.height = digs.height AND e.nft_id = digs.nft_id "
+                   "AND e.replay_on_api = 0)")
 
 
 def calculate(block_hash, species):
@@ -195,22 +187,92 @@ def read_block(api, height):
     return block
 
 
-def submit_form(row):
-    values = (row["wallet"], row["height"], row["block_hash"], row["nft_id"], row["species"],
-              row["vein"], row["ore"])
-    body = urlencode({"entry." + key: value for key, value in zip(FIELDS, values)}).encode("ascii")
-    request = Request(FORM, data=body, headers={
-        "Content-Type": "application/x-www-form-urlencoded",
-        "User-Agent": "SatlingsDigger/1.0",
-    }, method="POST")
-    with build_opener(NoRedirect()).open(request, timeout=25) as response:
-        code = response.status
-        html = response.read().decode(response.headers.get_content_charset() or "utf-8", errors="replace")
-    parser = FormText()
-    parser.feed(html)
-    parser.close()
-    text = " ".join(" ".join(parser.parts).split()).lower()
-    return code == 200 and any(phrase in text for phrase in RECEIPTS), "HTTP {}".format(code)
+def redirect_detail(code, location, endpoint=FINDS_API):
+    if not location:
+        return "HTTP {}; Location missing".format(code)
+    if any(ord(char) < 32 or ord(char) == 127 for char in location):
+        return "HTTP {}; Location invalid".format(code)
+    try:
+        target = urlsplit(urljoin(endpoint, location))
+        if target.scheme in ("http", "https") and target.hostname:
+            # Omit query parameters, fragments and credentials from the log and database.
+            safe_url = urlunsplit((target.scheme, target.hostname, target.path, "", ""))
+            return "HTTP {}; Location: {}; not followed".format(code, safe_url)
+    except ValueError:
+        pass
+    return "HTTP {}; Location invalid".format(code)
+
+
+def api_receipt(code, body):
+    detail = "HTTP {}".format(code)
+    try:
+        result = json.loads(body.decode("utf-8"))
+    except ValueError:
+        result = None
+    if not isinstance(result, dict):
+        return False, detail + "; expected a JSON object"
+    status = result.get("status")
+    if 200 <= code < 300 and result.get("ok") is True and status == "verified":
+        return True, detail + "; API verified"
+    for label, value in (("status", status), ("reason", result.get("reason"))):
+        if isinstance(value, str) and value:
+            detail += "; {}: {}".format(label, json.dumps(value[:250], ensure_ascii=False))
+    return False, detail + "; API verification not confirmed"
+
+
+def form_receipt(code, body):
+    detail = "HTTP {}".format(code)
+    html = body.decode("utf-8", errors="replace")
+    html = re.sub(r"<(script|style)\b[^>]*>.*?</\1\s*>", "", html, flags=re.I | re.S)
+    text = " ".join(unescape(re.sub(r"<!--.*?-->|<[^>]*>", " ", html, flags=re.S)).lower().split())
+    receipts = ("your response has been recorded", "您的回复已记录", "我們已經收到您回覆的表格",
+                "已記錄你的回覆", "已記錄您的回覆")
+    if 200 <= code < 300 and any(receipt in text for receipt in receipts):
+        return True, detail + "; Google Forms receipt confirmed"
+    return False, detail + "; Google Forms receipt not confirmed"
+
+
+def wait_before_submit():
+    if _next_post_at is not None:
+        remaining = _next_post_at - time.monotonic()
+        if remaining > 0:
+            time.sleep(remaining)
+
+
+def submit_find(row):
+    global _next_post_at
+    payload = {"wallet": row["wallet"], "block": row["height"], "hash": row["block_hash"],
+               "item": row["nft_id"], "species": row["species"], "vein": row["vein"], "find": row["ore"]}
+    headers = {"User-Agent": "SatlingsDigger/1.0"}
+    if row["height"] < API_START_HEIGHT:
+        endpoint, receipt = FORM_ENDPOINT, form_receipt
+        body = urlencode([("entry." + field, payload[key]) for field, key in FORM_FIELDS]).encode("ascii")
+        headers.update({"Content-Type": "application/x-www-form-urlencoded", "Accept": "text/html",
+                        "Accept-Language": "en"})
+    else:
+        endpoint, receipt = FINDS_API, api_receipt
+        body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        headers.update({"Content-Type": "application/json", "Accept": "application/json",
+                        "Origin": SATLINGS_ORIGIN, "Referer": SATLINGS_ORIGIN + "/"})
+    request = Request(endpoint, data=body, headers=headers, method="POST")
+    opener = build_opener(NoRedirect())
+    for attempt in range(HTTP_302_RETRIES + 1):
+        delay = random.randint(*SUBMISSION_DELAY_RANGE)
+        try:
+            with opener.open(request, timeout=25) as response:
+                return receipt(response.status, response.read())
+        except HTTPError as exc:
+            with closing(exc):
+                if not 300 <= exc.code < 400:
+                    return receipt(exc.code, exc.read())
+                detail = redirect_detail(exc.code, exc.headers.get("Location") if exc.headers else None, endpoint)
+                if exc.code != 302 or attempt == HTTP_302_RETRIES:
+                    return False, detail
+            logging.warning("Block %s #%s: %s; retry %s/%s in %ss",
+                            row["height"], row["nft_id"], detail, attempt + 1, HTTP_302_RETRIES, delay)
+        finally:
+            _next_post_at = time.monotonic() + delay
+        wait_before_submit()
 
 
 @contextmanager
@@ -232,9 +294,18 @@ def writer(db_path):
                 if "wallet" not in columns:
                     db.execute("ALTER TABLE nfts ADD COLUMN wallet TEXT NOT NULL DEFAULT ''")
                     db.execute("UPDATE nfts SET wallet = COALESCE((SELECT wallet FROM state), '')")
-                if not any(row["name"] == "wallet" for row in db.execute("PRAGMA table_info(digs)")):
+                dig_columns = {row["name"] for row in db.execute("PRAGMA table_info(digs)")}
+                if "wallet" not in dig_columns:
                     db.execute("ALTER TABLE digs ADD COLUMN wallet TEXT NOT NULL DEFAULT ''")
                     db.execute("UPDATE digs SET wallet = COALESCE((SELECT wallet FROM state), '')")
+                if "api_attempted" not in dig_columns:
+                    db.execute("ALTER TABLE digs ADD COLUMN api_attempted INTEGER NOT NULL DEFAULT 0")
+                if "form_attempted" not in dig_columns:
+                    db.execute("ALTER TABLE digs ADD COLUMN form_attempted INTEGER NOT NULL DEFAULT 0")
+                external_columns = {row["name"] for row in db.execute("PRAGMA table_info(external_digs)")}
+                if "replay_on_api" not in external_columns:
+                    db.execute("ALTER TABLE external_digs ADD COLUMN replay_on_api INTEGER NOT NULL DEFAULT 0")
+                    db.execute("UPDATE external_digs SET replay_on_api = 1 WHERE height >= ?", (API_START_HEIGHT,))
             yield db
 
 
@@ -281,9 +352,10 @@ def record_block(db, height, block, mode, include_history=False):
             "SELECT nft_id, species, wallet, start_height FROM nfts n "
             "WHERE (held_since IS NULL OR held_since <= ?) "
             "AND NOT EXISTS (SELECT 1 FROM digs d WHERE d.height = ? AND d.nft_id = n.nft_id) "
-            "AND NOT EXISTS (SELECT 1 FROM external_digs e WHERE e.height = ? AND e.nft_id = n.nft_id)",
+            "AND NOT EXISTS (SELECT 1 FROM external_digs e WHERE e.height = ? AND e.nft_id = n.nft_id "
+            "AND e.replay_on_api = 0)",
             (height, height, height)):
-        if height < LAUNCH_HEIGHT or (height < start_height and not include_history):
+        if height < DIG_START_HEIGHT or (height < start_height and not include_history):
             continue
         vein, ore = calculate(block_hash, species)
         rows.append((height, nft_id, block_hash, species, vein, ore, block_day, status, wallet))
@@ -299,12 +371,25 @@ def recover_sending(db):
         count = db.execute("UPDATE digs SET status = 'unknown', detail = 'Submission interrupted before receipt was saved' "
                            "WHERE status = 'sending'").rowcount
     if count:
-        logging.warning("%s interrupted submissions need review; none will be resent", count)
+        logging.warning("%s interrupted submissions marked unknown", count)
 
 
 def send_pending(db, api, tip, first_height=0):
-    return send_rows(db, api, db.execute("SELECT * FROM digs WHERE status = 'pending' AND height BETWEEN ? AND ? "
-                                        "ORDER BY height, nft_id", (first_height, tip)).fetchall())
+    # Retry unresolved legacy form submissions once. At the API cutover, replay legacy receipts too.
+    rows = db.execute("""
+        SELECT d.* FROM digs d
+        JOIN nfts n ON n.nft_id = d.nft_id AND n.wallet = d.wallet AND n.species = d.species
+        WHERE d.height BETWEEN ? AND ?
+          AND ((d.height < ? AND d.form_attempted = 0 AND d.status IN ('pending', 'unknown'))
+               OR (d.height >= ? AND d.api_attempted = 0
+                   AND (d.status IN ('pending', 'submitted', 'unknown') OR
+                        (d.status = 'cancelled' AND d.detail = 'Submitted elsewhere'))))
+          AND (n.held_since IS NULL OR n.held_since <= d.height)
+          AND NOT EXISTS (SELECT 1 FROM external_digs e WHERE e.height = d.height
+                          AND e.nft_id = d.nft_id AND e.replay_on_api = 0)
+        ORDER BY d.height, d.nft_id
+    """, (max(DIG_START_HEIGHT, first_height), tip, API_START_HEIGHT, API_START_HEIGHT)).fetchall()
+    return send_rows(db, api, rows)
 
 
 def send_rows(db, api, rows):
@@ -317,13 +402,19 @@ def send_rows(db, api, rows):
             if block_hash_at(api, row["height"]) != row["block_hash"]:
                 raise ChainChanged("Pending block {} changed".format(row["height"]))
             checked_block = block_key
+        # Leave the row eligible if the worker stops while waiting to send it.
+        wait_before_submit()
+        use_form = row["height"] < API_START_HEIGHT
+        attempt_column = "form_attempted" if use_form else "api_attempted"
         with db:
-            db.execute("UPDATE digs SET status = 'sending' WHERE height = ? AND nft_id = ?", key)
+            db.execute("UPDATE digs SET status = 'sending', {} = 1 WHERE height = ? AND nft_id = ?"
+                       .format(attempt_column), key)
+        if row["status"] != "pending":
+            logging.info("Block %s #%s: resubmitting legacy %s dig via %s", key[0], key[1], row["status"],
+                         "Google Forms" if use_form else "API")
         try:
-            confirmed, detail = submit_form(row)
+            confirmed, detail = submit_find(row)
             status = "submitted" if confirmed else "unknown"
-            if not confirmed:
-                detail += "; confirmation text missing"
         except Exception as exc:
             # Transmission may already have happened, including when reading/parsing the reply fails.
             status, detail = "unknown", str(exc)
@@ -339,11 +430,11 @@ def send_rows(db, api, rows):
 
 
 def queue_missing_history(db, api, tip, tip_block, ceiling, mode):
-    if ceiling < LAUNCH_HEIGHT:
+    if ceiling < DIG_START_HEIGHT:
         return 0
     # The synced database preserves an explicit holding height even if the fourth
-    # column is later omitted. Without one, start at the project launch block.
-    eligible = [(number, species, wallet, max(LAUNCH_HEIGHT, held_since or LAUNCH_HEIGHT))
+    # column is later omitted. Without one, assume holdings began by the first digging block.
+    eligible = [(number, species, wallet, max(DIG_START_HEIGHT, held_since or DIG_START_HEIGHT))
                 for number, species, wallet, held_since in db.execute(
                     "SELECT nft_id, species, wallet, held_since FROM nfts "
                     "WHERE held_since IS NULL OR held_since <= ? ORDER BY nft_id", (ceiling,))]
@@ -379,25 +470,26 @@ def poll(db, mode, nfts, startup=False, external=None, live_from=None, tip_snaps
     start, last_hash = db.execute("SELECT next_height, last_hash FROM state").fetchone()
     if last_hash and tip == start - 1 and tip_block[0] != last_hash:
         raise ChainChanged("Tracked tip {} changed".format(tip))
-    if live_from is not None and start < live_from:
-        if tip < live_from - 1:
+    first_height = max(DIG_START_HEIGHT, live_from or 0)
+    if start < first_height:
+        if tip < first_height - 1:
             return
-        anchor = tip_block[0] if tip == live_from - 1 else block_hash_at(api, live_from - 1)
+        anchor = tip_block[0] if tip == first_height - 1 else block_hash_at(api, first_height - 1)
         with db:
-            db.execute("UPDATE state SET next_height = ?, last_hash = ? WHERE id = 1", (live_from, anchor))
-        logging.info("Backfill disabled; skipping blocks %s through %s", start, live_from - 1)
-        start, last_hash = live_from, anchor
+            db.execute("UPDATE state SET next_height = ?, last_hash = ? WHERE id = 1", (first_height, anchor))
+        logging.info("Skipping blocks %s through %s before start height %s", start, first_height - 1, first_height)
+        start = first_height
+    elif startup and nfts and last_hash and tip > start - 1 and block_hash_at(api, start - 1) != last_hash:
+        raise ChainChanged("Tracked chain changed; review it before backfilling")
     if startup:
-        if nfts and last_hash and tip > start - 1 and block_hash_at(api, start - 1) != last_hash:
-            raise ChainChanged("Tracked chain changed; review it before backfilling")
         count = queue_missing_history(db, api, tip, tip_block, min(tip, start - 1), mode)
         logging.info("Startup backfill from block %s: %s missing historical digs recorded before live cursor %s",
-                     LAUNCH_HEIGHT, count, start)
+                     DIG_START_HEIGHT, count, start)
     for height in range(start, tip + 1):
         record_block(db, height, tip_block if height == tip else read_block(api, height), mode,
                      include_history=startup)
     if mode == "live":
-        send_pending(db, api, tip, first_height=live_from or 0)
+        send_pending(db, api, tip, first_height=first_height)
 
 
 def recorded_pairs(db, first, last):
@@ -405,18 +497,24 @@ def recorded_pairs(db, first, last):
         return set()
     rows = {tuple(row) for row in db.execute("SELECT height,nft_id FROM digs WHERE height BETWEEN ? AND ?",
                                               (first, last))}
-    has_external = db.execute(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'external_digs'").fetchone()
-    if has_external:
-        rows.update(tuple(row) for row in db.execute("SELECT height,nft_id FROM external_digs WHERE height BETWEEN ? AND ?",
-                                                      (first, last)))
+    # A read-only preview can see the old schema. Its external entries at the cutover
+    # and later were recorded before the API migration.
+    external_columns = {row[1] for row in db.execute("PRAGMA table_info(external_digs)")}
+    if "replay_on_api" in external_columns:
+        rows.update(tuple(row) for row in db.execute(
+            "SELECT height,nft_id FROM external_digs WHERE height BETWEEN ? AND ? AND replay_on_api = 0",
+            (first, last)))
+    elif external_columns:
+        rows.update(tuple(row) for row in db.execute(
+            "SELECT height,nft_id FROM external_digs WHERE height BETWEEN ? AND ?",
+            (first, min(last, API_START_HEIGHT - 1))))
     return rows
 
 
 def plan_backfill(db, nfts, first, last, nft_id, external=()):
     if not 1 <= first <= last or last - first + 1 > BACKFILL_LIMIT:
         raise ValueError("Backfill needs an inclusive range of 1 to {} positive block heights".format(BACKFILL_LIMIT))
-    first = max(first, LAUNCH_HEIGHT)
+    first = max(first, DIG_START_HEIGHT)
     if first > last:
         return None, []
     if nft_id is not None and nft_id not in nfts:
@@ -495,7 +593,7 @@ def run_backfill(db_path, nfts_path, first, last, nft_id=None, submit=False):
                         "VALUES (?,?,?,?,?,?,?,?,'pending')", row)
                     pending.append(db.execute("SELECT * FROM digs WHERE rowid = ?", (cursor.lastrowid,)).fetchone())
             confirmed, ore = send_rows(db, api, pending)
-            logging.info("Backfill: %s/%s Google receipts, %s ore confirmed received, %s unknown",
+            logging.info("Backfill: %s/%s submission receipts confirmed, %s ore with receipts, %s unknown",
                          confirmed, len(rows), ore, len(rows) - confirmed)
         return
 
@@ -585,7 +683,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--nfts", type=Path, default=ROOT / "nfts.txt")
     parser.add_argument("--db", type=Path, help="SQLite path; live and preview use separate files by default")
-    parser.add_argument("--submit", action="store_true", help="enable LIVE Google Forms POSTs")
+    parser.add_argument("--submit", action="store_true", help="enable live submissions via Google Forms or the Satlings API")
     parser.add_argument("--once", action="store_true", help="run one poll and exit")
     parser.add_argument("--interval", type=int, default=60, help="seconds between polls (default 60)")
     parser.add_argument("--report", nargs="?", const="today", metavar="YYYY-MM-DD", help="read daily totals and exit")
@@ -595,7 +693,7 @@ def main(argv=None):
     backfill.add_argument("--auto-backfill", dest="auto_backfill", action="store_true", default=None,
                           help="scan for missing historical digs on startup (default)")
     backfill.add_argument("--no-backfill", dest="auto_backfill", action="store_false",
-                          help="only dig blocks after the startup tip; leave older pending digs unsent")
+                          help="only send digs for blocks after the startup tip")
     parser.add_argument("--nft", type=int, metavar="ID", help="only backfill this NFT")
     args = parser.parse_args(argv)
     if args.interval < 1:
